@@ -25,6 +25,7 @@ Client nối vào giữa khung giờ sẽ nhận ngay tin đang hiện, với ti
 
 Push tay (chỉ admin): POST /push  header Authorization: Bearer <TOKEN>
         body JSON  {"text": "...", "face": "heart", "time_display": 20}
+  POST /admin/reply   (Bearer <TOKEN>) {"user","text","face","time_display"} -> trả lời riêng 1 user
 
 Chat (client -> admin):
   POST /chat          header Authorization: Bearer <token phiên>   body {"text": "..."}   (tối đa 200 ký tự, 1 tin/giây)
@@ -207,8 +208,9 @@ def _chat_path(user):
     # quote(safe='') đổi cả '/' và '\\' thành %XX -> tên tài khoản lạ cũng không thoát ra khỏi thư mục chats/
     return os.path.join(CHAT_DIR, quote(user, safe='') + '.txt')
 
-def _msg(user, t, text):
-    return {'id': '%s@%s' % (user, t), 'time': t, 'user': user, 'text': text}
+def _msg(user, t, text, d='in'):
+    # dir: 'in' = user gửi admin, 'out' = admin trả lời user
+    return {'id': '%s@%s%s' % (user, t, '' if d == 'in' else '/out'), 'time': t, 'user': user, 'dir': d, 'text': text}
 
 def load_chat():
     try: names = os.listdir(CHAT_DIR)
@@ -219,8 +221,11 @@ def load_chat():
         try:
             with open(os.path.join(CHAT_DIR, fn), encoding='utf-8') as f:
                 for ln in f.read().splitlines():
-                    if '\t' in ln:
-                        t, text = ln.split('\t', 1); dq.append(_msg(user, t, text))
+                    parts = ln.split('\t', 2)
+                    if len(parts) == 3 and parts[1] in ('in', 'out'):
+                        dq.append(_msg(user, parts[0], parts[2], parts[1]))
+                    elif len(parts) >= 2:                       # định dạng cũ: time\ttext
+                        dq.append(_msg(user, parts[0], ln.split('\t', 1)[1]))
         except OSError:
             continue
         if dq: chat_by_user[user] = dq
@@ -233,23 +238,52 @@ def _save_user(user):
     os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=CHAT_DIR, prefix='.tmp-')
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(''.join('%s\t%s\n' % (m['time'], m['text']) for m in chat_by_user[user]))
+        f.write(''.join('%s\t%s\t%s\n' % (m['time'], m['dir'], m['text']) for m in chat_by_user[user]))
     os.chmod(tmp, 0o600)
     os.replace(tmp, _chat_path(user))
 
-def add_chat(user, text):
+def add_chat(user, text, d='in'):
     with chat_lock:
         dq = chat_by_user.setdefault(user, collections.deque(maxlen=CHAT_KEEP))
         t = now().strftime('%Y-%m-%d %H:%M:%S')
-        m = _msg(user, t, text); k = 2
+        m = _msg(user, t, text, d); k = 2; base = m['id']
         while any(x['id'] == m['id'] for x in dq):
-            m['id'] = '%s@%s#%d' % (user, t, k); k += 1
+            m['id'] = '%s#%d' % (base, k); k += 1
         dq.append(m)                   # deque đầy thì tự bỏ tin cũ nhất
         try: _save_user(user)
         except OSError as e: print('! không ghi được %s: %s' % (_chat_path(user), e), flush=True)
         payload = 'data: %s\n\n' % json.dumps(m, ensure_ascii=False)
         for q in admins: q.put(payload)
         return m
+
+# --- người dùng đang online + trả lời của admin ---
+online = {}                         # tên -> danh sách hàng đợi đang nối
+pending = {}                        # tên -> tin admin gửi khi user offline (giao khi user nối lại)
+REPLY_MAX = 60
+FACES = ('happy', 'cheer', 'open', 'heart', 'relax', 'star', 'smile')
+
+def notify_admins(obj):
+    payload = 'data: %s\n\n' % json.dumps(obj, ensure_ascii=False)
+    with chat_lock:
+        for q in admins: q.put(payload)
+
+def user_list():
+    names = set(load_accounts()) | set(chat_by_user)
+    with lock: on = {u for u, qs in online.items() if qs}
+    return [{'user': u, 'online': u in on} for u in sorted(names)]
+
+def reply_event(text, face='smile', secs=30):
+    return json.dumps({'text': 'Admin: ' + text, 'face': face, 'time_display': secs, 'from': 'admin'}, ensure_ascii=False)
+
+def send_reply(user, text, face='smile', secs=30):
+    """Gửi 1 user. Trả về True nếu user đang online, False nếu để chờ giao."""
+    payload = 'data: %s\n\n' % reply_event(text, face, secs)
+    with lock:
+        qs = list(online.get(user, ()))
+        if not qs:
+            pending.setdefault(user, collections.deque(maxlen=CHAT_KEEP)).append(payload)
+    for q in qs: q.put(payload)
+    return bool(qs)
 
 def clean_text(t):
     t = ''.join(' ' if ch in '\r\n\t' else ch for ch in str(t) if ch >= ' ' or ch in '\r\n\t')
@@ -298,7 +332,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers(); self.wfile.write(data)
 
-    def _stream(self, label, first, group, glock):
+    def _stream(self, label, first, group, glock, user=None):
         """Mở luồng SSE: gửi các dòng 'first', rồi chuyển tiếp mọi thứ đưa vào hàng đợi của nhóm 'group'."""
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -307,6 +341,11 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         q = queue.Queue()
         with glock: group.append(q)
+        if user:
+            with lock:
+                online.setdefault(user, []).append(q)
+                first = list(first) + list(pending.pop(user, ()))
+            notify_admins({'type': 'presence', 'user': user, 'online': True})
         print('[%s] %s nối vào' % (now().strftime('%H:%M:%S'), label), flush=True)
         try:
             self.wfile.write(b': hello\n\n')
@@ -321,6 +360,11 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             with glock: group.remove(q)
+            if user:
+                with lock:
+                    online[user].remove(q); gone = not online[user]
+                    if gone: del online[user]
+                if gone: notify_admins({'type': 'presence', 'user': user, 'online': False})
             print('[%s] %s ngắt kết nối' % (now().strftime('%H:%M:%S'), label), flush=True)
 
     def do_GET(self):
@@ -329,7 +373,7 @@ class H(BaseHTTPRequestHandler):
             if not user:
                 return self._reply(401, {'error': 'chưa đăng nhập hoặc phiên hết hạn'})
             cur = active_event()   # nối giữa khung giờ -> thấy ngay tin đang hiện
-            return self._stream(user, ['data: %s\n\n' % cur] if cur else [], clients, lock)
+            return self._stream(user, ['data: %s\n\n' % cur] if cur else [], clients, lock, user)
         if self.path == '/admin/events':
             ip = 'admin:' + self.client_address[0]
             wait = locked_until(ip)
@@ -340,6 +384,7 @@ class H(BaseHTTPRequestHandler):
             if not ok:
                 return self._reply(401, {'error': 'sai khoá admin'})
             with chat_lock: history = ['data: %s\n\n' % json.dumps(m, ensure_ascii=False) for m in chat_history()]
+            history.append('data: %s\n\n' % json.dumps({'type': 'users', 'users': user_list()}, ensure_ascii=False))
             return self._stream('ADMIN', history, admins, chat_lock)
         return self._reply(404)
 
@@ -352,6 +397,8 @@ class H(BaseHTTPRequestHandler):
             return self._login(body)
         if self.path == '/chat':
             return self._chat(body)
+        if self.path == '/admin/reply':
+            return self._admin_reply(body)
         if self.path != '/push':
             return self._reply(404)
         if not hmac.compare_digest(self._bearer().encode('utf-8'), TOKEN.encode('utf-8')):
@@ -361,6 +408,23 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = json.dumps({'text': body}, ensure_ascii=False)
         self._reply(200, {'sent_to': broadcast(body)})
+
+    def _admin_reply(self, body):
+        if not hmac.compare_digest(self._bearer().encode('utf-8'), TOKEN.encode('utf-8')):
+            return self._reply(401, {'error': 'sai khoá admin'})
+        try:
+            j = json.loads(body); user = str(j.get('user', '')); text = clean_text(j.get('text', ''))[:REPLY_MAX]
+            face = j.get('face', 'smile'); secs = int(j.get('time_display', 30))
+        except (ValueError, AttributeError, TypeError):
+            return self._reply(400, {'error': 'body phải là JSON {"user": "...", "text": "..."}'})
+        if not text or user not in load_accounts():
+            return self._reply(400, {'error': 'thiếu nội dung hoặc tài khoản không tồn tại'})
+        if face not in FACES: face = 'smile'
+        secs = max(3, min(600, secs))
+        delivered = send_reply(user, text, face, secs)
+        add_chat(user, text, 'out')
+        print('[%s] admin -> %s: %s%s' % (now().strftime('%H:%M:%S'), user, text, '' if delivered else ' (chờ user online)'), flush=True)
+        self._reply(200, {'ok': True, 'delivered': delivered})
 
     def _chat(self, body):
         user = session_user(self._bearer())
@@ -406,5 +470,10 @@ if __name__ == '__main__':
         print('! Chưa có tài khoản nào trong %s -> không ai đăng nhập được. Tạo bằng: python3 sse_server.py adduser <tên>' % ACCOUNTS_FILE, flush=True)
     load_chat()
     threading.Thread(target=scheduler, daemon=True).start()
+    def refresh_users():                # tài khoản mới thêm vào accounts.txt cũng hiện bên admin
+        while True:
+            time.sleep(10)
+            if admins: notify_admins({'type': 'users', 'users': user_list()})
+    threading.Thread(target=refresh_users, daemon=True).start()
     print('SSE server http://0.0.0.0:%d  tz=%s  giờ server=%s  tài khoản=%d' % (PORT, TZ_NAME, now().strftime('%H:%M:%S'), len(load_accounts())), flush=True)
     ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
